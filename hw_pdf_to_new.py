@@ -1,19 +1,21 @@
 """
-Handwritten PDF -> structured Excel
+Handwritten PDF -> clean text (.txt, Notepad-ready)   [Excel pipeline still available]
 
-Pipeline (engine=vlm):
-    PDF page -> image -> VLM transcription (image -> text only)
-             -> text-only LLM extraction (with per-value evidence)
-             -> evidence validation (anti-hallucination)
-             -> Excel (Data / Evidence / Raw OCR sheets)
+DEFAULT (what you want right now):
+    PDF page -> image -> VLM transcription -> cleanup -> neat .txt per PDF
+
+    python hw_pdf_to_new.py scans --out-dir out_fixed --debug dbg_fixed
+
+Optional Excel pipeline (old behaviour), pick any non-text mode:
+    python hw_pdf_to_new.py scans --mode cells --columns "Field,Value"
 
 Requirements:
     pip install pymupdf opencv-python numpy pillow openpyxl
     (TrOCR engine only: pip install transformers torch)
 
-Ollama must be running and BOTH models must be pulled, e.g.:
-    ollama pull qwen3-vl:8b
-    ollama pull qwen2.5:7b
+Ollama must be running and the model(s) pulled, e.g.:
+    ollama pull qwen2.5vl:7b        (vision model, used for the .txt output)
+    ollama pull qwen2.5:7b          (only needed for the Excel extraction modes)
 """
 
 import time
@@ -22,8 +24,10 @@ import base64
 import io
 import json
 import re
+import unicodedata
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -100,6 +104,16 @@ class TrOCR:
         return text.strip(), 1.0
 
 
+_TROCR_CACHE = {}
+
+
+def get_trocr(model_name):
+    """Load TrOCR once per run instead of once per PDF."""
+    if model_name not in _TROCR_CACHE:
+        _TROCR_CACHE[model_name] = TrOCR(model_name)
+    return _TROCR_CACHE[model_name]
+
+
 # ============================================================
 # Image utils
 # ============================================================
@@ -116,22 +130,36 @@ def pad_white(img, pad=10):
 
 
 def clean_page(page):
-    gray = cv2.cvtColor(page, cv2.COLOR_RGB2GRAY)
-    gray = cv2.GaussianBlur(gray, (3, 3), 0)  # mild denoise only
-    return cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+    """
+    Preserve the original handwriting.
+    Avoid Gaussian blur because it can remove thin pen strokes
+    and small details from handwritten characters.
+    """
+    return np.ascontiguousarray(page.copy())
 
 
-def encode_jpeg(image, max_side=1800):
+def encode_png(image, max_side=2800):
+    """
+    Encode the page as lossless PNG.
+    Resize only when the image exceeds max_side.
+    """
     h, w = image.shape[:2]
     scale = min(1.0, max_side / max(h, w))
 
     if scale < 1.0:
         image = cv2.resize(
-            image, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA
+            image,
+            (int(w * scale), int(h * scale)),
+            interpolation=cv2.INTER_AREA
         )
 
     buf = io.BytesIO()
-    Image.fromarray(image).save(buf, format="JPEG", quality=92)
+    Image.fromarray(image).save(
+        buf,
+        format="PNG",
+        optimize=True
+    )
+
     return base64.b64encode(buf.getvalue()).decode("utf-8")
 
 
@@ -303,6 +331,8 @@ def ollama_chat(messages, model, url, temperature=0, fmt="json",
         raise RuntimeError(
             f"Cannot reach Ollama at {url} ({e.reason}). Is `ollama serve` running?"
         ) from None
+    except TimeoutError:
+        raise RuntimeError(f"Ollama timed out after {timeout}s for model '{model}'.") from None
 
     return result.get("message", {}).get("content", "")
 
@@ -329,7 +359,7 @@ def preflight(args):
         needed.append(args.vlm_model)
         if args.mode != "text":
             needed.append(args.ollama_model)
-    elif not args.no_llm:
+    elif args.mode != "text" and not args.no_llm:
         needed.append(args.ollama_model)
 
     if not needed:
@@ -351,6 +381,82 @@ def preflight(args):
             "Pull them first:\n" + cmds + "\n\n"
             "Installed: " + (", ".join(installed) or "(none)")
         )
+
+
+# ============================================================
+# Transcript cleanup  (this is what makes the .txt neat)
+# ============================================================
+
+_PREAMBLE_RE = re.compile(
+    r"^(here\s+is|here's|here\s+are|sure|certainly|okay|ok)\b.*"
+    r"(transcri|text|image|page)\b.*$",
+    re.I,
+)
+
+
+def clean_transcript(text):
+    """
+    Turn raw VLM output into tidy plain text:
+      - drop <think> blocks, code fences, 'Here is the transcription:' chatter
+      - strip markdown (#, **bold**, bullets-as-asterisks) the model sneaks in
+      - normalise unicode, odd spaces, tabs, trailing whitespace
+      - collapse runs of blank lines to ONE blank line
+      - kill repetition loops (same line 3+ times in a row)
+    """
+    if not text:
+        return ""
+
+    text = re.sub(r"<think>.*?</think>", "", str(text), flags=re.S)
+    text = unicodedata.normalize("NFC", text)
+    for bad in ("\u00a0", "\u2009", "\u202f", "\u200b", "\ufeff"):
+        text = text.replace(bad, " " if bad in ("\u00a0", "\u2009", "\u202f") else "")
+    text = ILLEGAL_CHARACTERS_RE.sub("", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+
+    out = []
+    prev, run = None, 0
+    seen_content = False
+
+    for raw in text.split("\n"):
+        line = raw.strip()
+
+        if line.startswith("```"):          # code fence marker
+            continue
+        if not seen_content and line and _PREAMBLE_RE.match(line):
+            continue                        # model chatter before the real text
+
+        line = re.sub(r"^#{1,6}\s+", "", line)           # markdown headers
+        line = re.sub(r"\*\*(.+?)\*\*", r"\1", line)      # **bold**
+        line = re.sub(r"^\*\s+", "- ", line)              # '* item' -> '- item'
+        line = re.sub(r"[ \t]+", " ", line)               # tabs / double spaces
+
+        if not line:
+            if out and out[-1] != "":
+                out.append("")
+            prev, run = None, 0
+            continue
+
+        if line == prev:
+            run += 1
+            if run >= 2:                    # third identical line in a row -> drop
+                continue
+        else:
+            prev, run = line, 0
+
+        seen_content = True
+        out.append(line)
+
+    while out and out[-1] == "":
+        out.pop()
+    return "\n".join(out)
+
+
+def looks_degenerate(text):
+    """True if the model fell into a repetition loop (mostly duplicate lines)."""
+    lines = [l.strip() for l in text.split("\n") if l.strip()]
+    if len(lines) < 8:
+        return False
+    return len(set(lines)) / len(lines) < 0.3
 
 
 # ============================================================
@@ -381,7 +487,7 @@ def evidence_supported(value, evidence, transcript):
 
 
 # ============================================================
-# Text-only extraction
+# Text-only extraction (Excel pipeline)
 # ============================================================
 
 EXTRACT_SYSTEM = """
@@ -564,32 +670,180 @@ You are a strict OCR transcription system.
 Your ONLY task is to transcribe text that is actually visible in the image.
 
 Do NOT extract fields, interpret, summarize, classify, infer, or guess.
-Transcribe line by line, preserving spelling, numbers, dates, punctuation,
-names, addresses, labels, handwritten and printed text.
-Use a newline between lines of text.
+Transcribe line by line in natural reading order (top to bottom, left to right),
+preserving spelling, numbers, dates, punctuation, names, addresses, labels,
+handwritten and printed text.
+Use one newline between lines of text, and one blank line between clearly
+separate sections or paragraphs.
+For checkboxes write [x] if it is ticked/crossed/signed and [ ] if it is empty,
+placed right before its label.
 If a character or word is genuinely unreadable, use [?].
-Never invent missing text.
+Never invent missing text. Never repeat a line that is not repeated on the page.
 
-Output ONLY the plain transcribed text. No JSON, no markdown, no commentary.
+Output ONLY the plain transcribed text. No JSON, no markdown, no headings you
+made up, no commentary, no code fences.
 """
+
+# 1st try is deterministic; 2nd try is used only if the 1st came back empty,
+# looped, or errored. repeat_penalty + num_predict break repetition loops.
+TRANSCRIBE_ATTEMPTS = [
+    dict(temperature=0, extra_options=None),
+    dict(temperature=0.3, extra_options={"repeat_penalty": 1.15, "num_predict": 3000}),
+]
+
+
+def _unwrap_json(transcript):
+    """If the model wrapped its answer in JSON anyway, pull the text out."""
+    t = transcript.strip()
+    if t.startswith("{"):
+        try:
+            obj = json.loads(t)
+            inner = obj.get("transcript") or obj.get("text") or t
+            return "\n".join(map(str, inner)) if isinstance(inner, list) else str(inner)
+        except Exception:
+            pass
+    return transcript
+
+# ============================================================
+# PHASE 2: Layout-aware label/value pairing
+# ============================================================
+
+def extract_page_pairs(image_b64, args):
+    """
+    Identify labels and their corresponding handwritten values
+    directly from the page image.
+
+    Handles:
+    - Labels above values
+    - Labels beside values
+    - Horizontal tables with headers above values
+    - Multiple table rows
+
+    Never invent missing or unreadable values.
+    """
+
+    system = """
+You are a careful document layout and handwriting extraction system.
+
+Your task is to identify labels and pair them with their corresponding
+values using ONLY the visible page image.
+
+IMPORTANT RULES:
+
+1. Read the actual spatial layout of the page.
+2. Preserve the exact spelling, capitalization, numbers and wording.
+3. Never guess missing or unreadable text.
+4. Never invent a label or value.
+5. If a label is above a value, associate them only when their
+   spatial relationship is clear.
+6. If a table has headers in one row and values underneath,
+   pair each value with the header in the same column.
+7. For multiple table rows, repeat the appropriate header
+   for each corresponding value.
+8. For labels beside values, pair them when their alignment
+   clearly indicates a relationship.
+9. Do not pair unrelated text simply because it is nearby.
+10. If the relationship is uncertain, leave it out.
+
+Return JSON only, using this structure:
+
+{
+  "pairs": [
+    {
+      "label": "Age",
+      "value": "20"
+    },
+    {
+      "label": "Weight",
+      "value": "170"
+    }
+  ]
+}
+
+If no reliable pairs exist, return:
+
+{
+  "pairs": []
+}
+"""
+
+    messages = [
+        {
+            "role": "system",
+            "content": system
+        },
+        {
+            "role": "user",
+            "content": (
+                "Identify all clearly associated labels and values "
+                "on this page. Pay special attention to table "
+                "headers and the values directly underneath them."
+            ),
+            "images": [image_b64]
+        }
+    ]
+
+    try:
+        raw = ollama_chat(
+            messages,
+            model=args.vlm_model,
+            url=args.ollama_url,
+            temperature=0,
+            fmt="json",
+            timeout=900
+        )
+
+        data = json.loads(raw)
+
+    except Exception as e:
+        print(f"    Phase 2 warning: {str(e)[:120]}")
+        return []
+
+    pairs = data.get("pairs", [])
+
+    if not isinstance(pairs, list):
+        return []
+
+    results = []
+
+    for item in pairs:
+        if not isinstance(item, dict):
+            continue
+
+        label = str(item.get("label", "")).strip()
+        value = str(item.get("value", "")).strip()
+
+        if not label or not value:
+            continue
+
+        results.append({
+            "label": label,
+            "value": value
+        })
+
+    return results
 
 
 def vlm_transcribe_pages(pages, args, debug_dir=None, stem="doc"):
     transcripts = []
 
     for page_number, page in enumerate(pages, start=1):
+        label = f"page {page_number}/{len(pages)}"
+
+        if is_blank(page):
+            print(f"    {label}: blank, skipped")
+            transcripts.append("")
+            continue
+
+        t0 = time.perf_counter()
         cleaned = clean_page(page)
 
-        if debug_dir:
-            Path(debug_dir).mkdir(parents=True, exist_ok=True)
-            cv2.imwrite(
-                str(Path(debug_dir) / f"{stem}_p{page_number}.png"),
-                cv2.cvtColor(cleaned, cv2.COLOR_RGB2BGR),
-            )
+        # Encode the page image first
+        b64 = encode_png(cleaned, max_side=args.vlm_max_side)
 
-        b64 = encode_jpeg(cleaned, max_side=args.vlm_max_side)
+        # PHASE 1: Transcribe the page
+        print(f"    {label}: transcribing...")
 
-        # Ollama native format: images go in message["images"] as raw base64
         messages = [
             {"role": "system", "content": TRANSCRIBE_SYSTEM},
             {
@@ -599,26 +853,73 @@ def vlm_transcribe_pages(pages, args, debug_dir=None, stem="doc"):
             },
         ]
 
-        raw = ollama_chat(
-            messages, model=args.vlm_model, url=args.ollama_url,
-            temperature=0, fmt=None, timeout=900,
-        )
+        transcript, last_err = "", None
 
-        transcript = raw.strip()
-        # strip <think> blocks / JSON wrapper if the model added them anyway
-        transcript = re.sub(r"<think>.*?</think>", "", transcript, flags=re.S).strip()
-        if transcript.startswith("{"):
+        for att in TRANSCRIBE_ATTEMPTS:
             try:
-                t = json.loads(transcript).get("transcript", transcript)
-                transcript = ("\n".join(map(str, t)) if isinstance(t, list) else str(t)).strip()
-            except Exception:
-                pass
-        transcript = re.sub(r"^```\w*\n|\n```$", "", transcript).strip()
+                raw = ollama_chat(
+                    messages,
+                    model=args.vlm_model,
+                    url=args.ollama_url,
+                    fmt=None,
+                    timeout=900,
+                    **att,
+                )
+            except RuntimeError as e:
+                last_err = e
+                print(f"    {label}: retrying ({str(e)[:90]})")
+                continue
+
+            candidate = clean_transcript(_unwrap_json(raw))
+
+            if candidate and not looks_degenerate(candidate):
+                transcript = candidate
+                break
+
+            if candidate:
+                transcript = candidate
+
+            print(f"    {label}: empty/looping output, retrying with repeat penalty")
 
         if not transcript:
-            print(f"    WARNING: VLM returned empty text for page {page_number} "
-                  f"(model={args.vlm_model}). Try --vlm-model qwen2.5vl:7b")
+            if last_err:
+                transcript = f"[transcription failed: {str(last_err)[:150]}]"
 
+            print(
+                f"    WARNING: no text for {label} "
+                f"(model={args.vlm_model}). "
+                "Try --vlm-model qwen2.5vl:7b"
+            )
+        else:
+            print(f"    {label}: transcription completed")
+
+        # PHASE 2: Identify label/value relationships
+        print(f"    {label}: running Phase 2 layout analysis...")
+
+        try:
+            pairs = extract_page_pairs(b64, args)
+
+            if pairs:
+                structured_text = "\n".join(
+                    f"{item['label']}: {item['value']}"
+                    for item in pairs
+                )
+
+                transcript = (
+                    transcript.rstrip()
+                    + "\n\n"
+                    + "STRUCTURED FIELD PAIRS\n"
+                    + structured_text
+                )
+
+                print(f"    {label}: found {len(pairs)} field pair(s)")
+            else:
+                print(f"    {label}: no reliable field pairs found")
+
+        except Exception as e:
+            print(f"    {label}: Phase 2 failed ({str(e)[:120]})")
+
+        # Save final output once, after both phases
         if debug_dir:
             (Path(debug_dir) / f"{stem}_p{page_number}.txt").write_text(
                 transcript, encoding="utf-8"
@@ -626,8 +927,82 @@ def vlm_transcribe_pages(pages, args, debug_dir=None, stem="doc"):
 
         transcripts.append(transcript)
 
+        print(f"    {label}: completed ({time.perf_counter() - t0:.1f}s)")
+
     return transcripts
 
+
+
+def trocr_transcribe_pages(pages, args):
+    trocr = get_trocr(args.trocr_model)
+    transcripts = []
+    for page_number, page in enumerate(pages, start=1):
+        if is_blank(page):
+            transcripts.append("")
+            continue
+        lines = [item["text"] for item in run_lines(page, trocr)]
+        transcripts.append(clean_transcript("\n".join(lines)))
+        print(f"    page {page_number}/{len(pages)}: ok")
+    return transcripts
+
+
+def transcribe_pages(pages, args, stem="doc"):
+    if args.engine == "vlm":
+        return vlm_transcribe_pages(pages, args, args.debug or None, stem)
+    return trocr_transcribe_pages(pages, args)
+
+
+# ============================================================
+# Neat .txt output
+# ============================================================
+
+WIDTH = 64
+EMPTY_PAGE_NOTE = "[no text found on this page]"
+
+
+def format_txt(pdf_name, page_texts, args, plain=False):
+    """Build the final Notepad-ready text."""
+    total = len(page_texts)
+
+    if plain:
+        blocks = [t.strip() or EMPTY_PAGE_NOTE for t in page_texts]
+        return "\n\n".join(blocks).strip() + "\n"
+
+    engine = (f"vlm ({args.vlm_model})" if args.engine == "vlm"
+              else f"trocr ({args.trocr_model})")
+    unreadable = sum(t.count("[?]") for t in page_texts)
+
+    parts = [
+        "HANDWRITING TRANSCRIPT",
+        f"Source    : {pdf_name}",
+        f"Pages     : {total}",
+        f"Engine    : {engine}",
+        f"Unreadable: {unreadable} marker(s) [?]",
+        f"Created   : {datetime.now():%Y-%m-%d %H:%M}",
+        "=" * WIDTH,
+        "",
+    ]
+
+    for i, text in enumerate(page_texts, start=1):
+        parts.append(f"--- Page {i} of {total} ".ljust(WIDTH, "-"))
+        parts.append("")
+        parts.append(text.strip() or EMPTY_PAGE_NOTE)
+        parts.append("")
+
+    return "\n".join(parts).rstrip() + "\n"
+
+
+def write_txt(path, text):
+    """UTF-8 with BOM + Windows line endings so Notepad shows Ž/ā/ğ/ş/ı/Kurdish chars right."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8-sig", newline="\r\n") as f:
+        f.write(text)
+
+
+# ============================================================
+# Excel pipeline (optional, only for --mode cells/lines/extract)
+# ============================================================
 
 def run_vlm(pages, args, columns, stem="doc"):
     page_transcripts = vlm_transcribe_pages(pages, args, args.debug or None, stem)
@@ -663,17 +1038,6 @@ def run_vlm(pages, args, columns, stem="doc"):
     )
     return rows, raw
 
-
-def run_text_mode(pages, args, stem="doc"):
-    transcripts = vlm_transcribe_pages(pages, args, args.debug or None, stem)
-    return "\n\n".join(
-        f"===== PAGE {i} =====\n{t}" for i, t in enumerate(transcripts, start=1)
-    )
-
-
-# ============================================================
-# Excel writer
-# ============================================================
 
 def clean_cell(value):
     if value is None:
@@ -741,30 +1105,19 @@ def write_xlsx(path, rows, columns=None, raw_ocr=""):
     wb.save(path)
 
 
-# ============================================================
-# Process one PDF
-# ============================================================
-
-def process_pdf(pdf_path, args):
+def process_pdf_excel(pdf_path, args):
+    """Old Excel pipeline: returns (rows, raw_text, columns)."""
     pages = pdf_pages(pdf_path, dpi=args.dpi)
     stem = Path(pdf_path).stem
 
     columns = [x.strip() for x in args.columns.split(",") if x.strip()] \
         if args.columns else []
 
-    # ---- TEXT MODE ----
-    if args.mode == "text":
-        if args.engine != "vlm":
-            raise ValueError("--mode text requires --engine vlm")
-        return [], run_text_mode(pages, args, stem), None
-
-    # ---- VLM ----
     if args.engine == "vlm":
         rows, raw = run_vlm(pages, args, columns, stem)
         return rows, raw, (columns or ["Field", "Value"])
 
-    # ---- TrOCR ----
-    trocr = TrOCR(args.trocr_model)
+    trocr = get_trocr(args.trocr_model)
 
     if args.mode == "lines":
         all_lines = []
@@ -809,27 +1162,35 @@ def find_pdfs(input_path):
     if path.is_file():
         return [path] if path.suffix.lower() == ".pdf" else []
     if path.is_dir():
-        return sorted(path.glob("*.pdf"))
+        return sorted(p for p in path.iterdir()
+                      if p.is_file() and p.suffix.lower() == ".pdf")
     return []
 
 
 def main():
-    p = argparse.ArgumentParser(description="Handwritten PDF OCR -> structured Excel")
+    p = argparse.ArgumentParser(
+        description="Handwritten PDF OCR -> clean .txt (default) or Excel")
     p.add_argument("input", help="PDF file or directory containing PDFs")
-    p.add_argument("--engine", choices=["trocr", "vlm"], default="trocr")
-    p.add_argument("--mode", choices=["cells", "lines", "text"], default="cells")
-    p.add_argument("--columns", default="", help='Comma-separated, e.g. "Field,Value"')
+    p.add_argument("--engine", choices=["trocr", "vlm"], default="vlm")
+    p.add_argument("--mode", choices=["text", "cells", "lines"], default="text",
+                   help="text = clean .txt output (default); "
+                        "cells/lines = Excel pipeline")
+    p.add_argument("--columns", default="", help='Excel modes only, e.g. "Field,Value"')
     p.add_argument("--out-dir", default="out")
     p.add_argument("--debug", default="", help="Dir for page images / transcripts / crops")
-    p.add_argument("--dpi", type=int, default=220)
+    p.add_argument("--dpi", type=int, default=300)
     p.add_argument("--trocr-model", default="microsoft/trocr-base-handwritten")
-    p.add_argument("--vlm-model", default="qwen3-vl:8b")
-    p.add_argument("--vlm-max-side", type=int, default=1800)
+    p.add_argument("--vlm-model", default="qwen2.5vl:7b")
+    p.add_argument("--vlm-max-side", type=int, default=2800)
     p.add_argument("--ollama-model", default="qwen2.5:7b")
     p.add_argument("--ollama-url", default="http://localhost:11434")
     p.add_argument("--no-llm", action="store_true")
     p.add_argument("--num-ctx", type=int, default=8192,
                    help="Ollama context window; raise for long multi-page scans")
+    p.add_argument("--plain", action="store_true",
+                   help="txt: no header/page banners, just the text")
+    p.add_argument("--combine", action="store_true",
+                   help="txt: also write ALL_TRANSCRIPTS.txt with every PDF in one file")
     args = p.parse_args()
     global NUM_CTX
     NUM_CTX = args.num_ctx
@@ -847,22 +1208,37 @@ def main():
         Path(args.debug).mkdir(parents=True, exist_ok=True)
 
     ok = failed = 0
+    combined = []
 
     for i, pdf in enumerate(pdfs, start=1):
         print(f"[{i}/{len(pdfs)}] Processing {pdf.name}...")
         start_time = time.perf_counter()
 
         try:
-            rows, raw, columns = process_pdf(pdf, args)
-            elapsed = time.perf_counter() - start_time
-
+            # ---------------- TEXT MODE (default) ----------------
             if args.mode == "text":
-                out = out_dir / f"{pdf.stem}.txt"
-                out.write_text(raw, encoding="utf-8")
-                print(f"    -> {out}")
-                print(f"    time: {elapsed:.2f} seconds")
+                pages = pdf_pages(pdf, dpi=args.dpi)
+                page_texts = transcribe_pages(pages, args, pdf.stem)
+                final = format_txt(pdf.name, page_texts, args, plain=args.plain)
 
+                out = out_dir / f"{pdf.stem}.txt"
+                write_txt(out, final)
+                combined.append((pdf.name, final))
+
+                elapsed = time.perf_counter() - start_time
+                chars = sum(len(t) for t in page_texts)
+                empty = sum(1 for t in page_texts if not t.strip())
+                print(f"    -> {out}")
+                print(f"    time: {elapsed:.2f} seconds | pages: {len(pages)} "
+                      f"| chars: {chars} | empty pages: {empty}")
+                if chars == 0:
+                    print("    WARNING: nothing was transcribed -> check --debug page images")
+
+            # ---------------- EXCEL MODES ----------------
             else:
+                rows, raw, columns = process_pdf_excel(pdf, args)
+                elapsed = time.perf_counter() - start_time
+
                 out = out_dir / f"{pdf.stem}.xlsx"
                 write_xlsx(out, rows, columns=columns, raw_ocr=raw)
                 print(f"    -> {out}")
@@ -885,6 +1261,11 @@ def main():
         except Exception as e:
             failed += 1
             print(f"    FAILED: {e}")
+
+    if args.mode == "text" and args.combine and combined:
+        sep = "\n\n" + "#" * WIDTH + "\n\n"
+        write_txt(out_dir / "ALL_TRANSCRIPTS.txt", sep.join(t.rstrip() for _, t in combined) + "\n")
+        print(f"\ncombined -> {out_dir / 'ALL_TRANSCRIPTS.txt'}")
 
     print(f"\n[done] {ok} ok, {failed} failed")
 
