@@ -1,455 +1,369 @@
-# Handwritten PDF OCR → Excel
+# Handwritten PDF OCR
 
-A local Python pipeline for converting scanned or handwritten PDF pages into machine-readable text and, when the required fields are known, structured Excel data.
+A local Python application for transcribing scanned or handwritten PDF documents into text files, with optional Excel-oriented workflows.
 
-The current implementation is designed as an **initial internship prototype**. The actual document formats, fields, languages, handwriting styles, and accuracy requirements have not yet been finalized, so the project intentionally avoids claiming production-level OCR accuracy.
+The project is currently a prototype. It has been tested with sample documents, but its accuracy and performance have **not** been validated against the final internship document set. Results can vary significantly with handwriting, scan quality, language, page layout, and model choice.
 
-## Current pipeline
+## How it works
 
-### VLM workflow
+The main workflow uses a vision-language model (VLM) served locally by [Ollama](https://ollama.com/).
+
+### Default VLM text workflow
 
 ```text
-PDF
- │
- ▼
-PDF page rendered to image
- │
- ▼
-Light image cleanup
- │
- ▼
-Vision-language model (VLM)
-image → plain text transcription
- │
- ├─────────────── text mode ───────────────► .txt
- │
- ▼
-Text-only LLM extraction
- │
- ▼
-Evidence validation
- │
- ▼
-Excel workbook
- ├── Data
- ├── Evidence
- └── Raw OCR
+PDF file
+   |
+   v
+Render each page to an image (PyMuPDF)
+   |
+   v
+Preserve the page image and encode it as PNG
+   |
+   v
+Phase 1: VLM transcribes the visible page
+   |
+   v
+Phase 2: VLM analyses the page layout and identifies
+         label/value pairs
+   |
+   v
+Combine the transcript and any identified pairs
+   |
+   v
+UTF-8 .txt file
 ```
 
-The important design choice is that the VLM is asked to **transcribe what is visible**, rather than directly inventing or filling database fields. Structured extraction happens separately and is restricted to the OCR transcript.
+**Important:** Phase 2 is currently called for every non-blank page in the VLM workflow, including the default `--mode text`. It makes a separate image-analysis request and can noticeably increase processing time. If no reliable pairs are found, the transcript is still saved without the additional section.
+
+### Optional Excel workflows
+
+The script also contains alternative workflows:
+
+- **VLM + Excel:** transcribes each page, performs layout analysis, then uses a text-only Ollama model to extract user-specified columns. The workbook contains a `Data` sheet and a `Raw OCR` sheet; an `Evidence` sheet is added when extracted rows contain evidence.
+- **TrOCR + cells:** detects table-like cells and recognises their contents with TrOCR.
+- **TrOCR + lines:** splits pages into text lines and recognises them with TrOCR. By default, a text-only Ollama model then organises the recognised lines into the requested columns. Use `--no-llm` to skip that extraction step.
+
+These are optional paths; the default is VLM transcription to `.txt`.
 
 ## Features
 
-- PDF input, either a single file or a directory of PDFs.
-- PDF pages rendered locally with PyMuPDF.
-- Image preprocessing with OpenCV.
-- VLM transcription through a local Ollama server.
-- Optional text-only LLM extraction into user-specified columns.
-- Evidence attached to extracted values.
-- Evidence validation to reject values that cannot be supported by the OCR transcript.
-- Excel output using `openpyxl`.
-- Raw OCR/transcription preserved for inspection.
-- Debug page images and transcripts can be saved.
-- Optional TrOCR-based workflows are also present in the script.
+- Accepts one PDF file or a directory containing PDF files.
+- Renders PDF pages locally.
+- Uses lossless PNG encoding for VLM input and resizes only pages exceeding the configured maximum side length.
+- Connects to a local Ollama server for VLM and text-model inference.
+- Produces a readable text transcript for each PDF.
+- Can combine transcripts from a batch into one text file.
+- Offers optional Excel extraction, evidence output, and TrOCR workflows.
+- Can save page images, transcripts, and cell crops for debugging.
 
-## Current models
+## Models
 
-The current default VLM is:
+The current script defaults are:
 
-```text
-qwen3-vl:8b
-```
+| Purpose | Default model | Used for |
+|---|---|---|
+| Vision-language model | `qwen2.5vl:7b` | Page transcription and Phase 2 layout analysis |
+| Text model | `qwen2.5:7b` | Structured extraction in applicable Excel workflows |
+| TrOCR | `microsoft/trocr-base-handwritten` | Optional TrOCR recognition engine |
 
-The current default text extraction model is:
+The VLM model is required for the default workflow. The text model is additionally required for VLM-to-Excel extraction and, unless `--no-llm` is set, TrOCR line-to-Excel extraction. The TrOCR model is downloaded by the Transformers library when that path is first used.
 
-```text
-qwen2.5:7b
-```
-
-These are local Ollama models. No cloud OCR API is required by the current implementation.
-
-> Model choice may change once real internship documents are available.
+You can override the Ollama model names with `--vlm-model` and `--ollama-model`.
 
 ## Requirements
 
-- Windows/Linux/macOS
-- Python 3.10+ recommended
-- Ollama
-- Sufficient RAM/VRAM for the selected local model
-- The Python packages listed in `requirements.txt`
+### Core Python dependencies
 
-For the current Windows development environment, the project has also been tested with an NVIDIA GPU and CUDA-enabled PyTorch for the optional TrOCR path.
+- Python 3.10 or newer
+- PyMuPDF (`pymupdf`) — render PDF pages
+- OpenCV (`opencv-python`) — image processing and cell detection
+- NumPy (`numpy`) — image arrays
+- Pillow (`pillow`) — image handling and PNG encoding
+- openpyxl (`openpyxl`) — Excel workbook creation
+
+The current repository does not contain a `requirements.txt`; install the core packages directly as shown below.
+
+### External application
+
+- [Ollama](https://ollama.com/) — required for the default VLM workflow and the applicable extraction workflows.
+
+### Optional TrOCR dependencies
+
+- PyTorch (`torch`)
+- Hugging Face Transformers (`transformers`)
+
+Install PyTorch using the instructions appropriate for your operating system and CPU/GPU setup. A CUDA-enabled PyTorch build is optional; the script uses CUDA when PyTorch detects it and otherwise runs TrOCR on the CPU.
 
 ## Installation
 
-Create and activate a virtual environment:
+### 1. Create a virtual environment
+
+**Windows PowerShell:**
 
 ```powershell
 python -m venv .venv
-.venv\Scripts\activate
+.venv\Scripts\Activate.ps1
 ```
 
-Install the core dependencies:
+If PowerShell blocks activation, use Command Prompt instead:
 
-```powershell
-pip install -r requirements.txt
+```bat
+.venv\Scripts\activate.bat
 ```
 
-Install and start Ollama separately.
+**Linux/macOS:**
 
-Pull the current models:
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+```
 
-```powershell
-ollama pull qwen3-vl:8b
+### 2. Install the core Python packages
+
+```bash
+python -m pip install --upgrade pip
+python -m pip install pymupdf opencv-python numpy pillow openpyxl
+```
+
+### 3. Install and prepare Ollama
+
+Install Ollama from [ollama.com](https://ollama.com/), then pull the default VLM:
+
+```bash
+ollama pull qwen2.5vl:7b
+```
+
+For VLM-based Excel extraction, also pull the text model:
+
+```bash
 ollama pull qwen2.5:7b
 ```
 
-If Ollama is not already running:
+Start Ollama if it is not already running:
 
-```powershell
+```bash
 ollama serve
 ```
 
-Check installed models:
+On systems where the Ollama application starts the server automatically, launching the application is sufficient.
 
-```powershell
+Check the locally available models:
+
+```bash
 ollama list
 ```
 
-Check currently running models:
+### 4. (Optional) Install TrOCR dependencies
+
+Install PyTorch for your machine by following the [official PyTorch installation selector](https://pytorch.org/get-started/locally/). Then install Transformers:
+
+```bash
+python -m pip install transformers
+```
+
+The TrOCR model is fetched from Hugging Face the first time it is loaded. An internet connection may therefore be needed for the initial model download.
+
+## Usage
+
+Run commands from the repository directory, with the virtual environment activated.
+
+### 1. Transcribe a single PDF
+
+```bash
+python hw_pdf_to_new.py scans/scan.pdf
+```
+
+On Windows, this also works:
 
 ```powershell
-ollama ps
+python hw_pdf_to_new.py scans\scan.pdf
 ```
 
-## Main script
-
-The current project script is:
+The transcript is written to:
 
 ```text
-hw_pdf_to_new.py
+out/scan.txt
 ```
 
-If the project is cleaned up before delivery, a more neutral final name such as:
+### 2. Process every PDF in a directory
+
+```bash
+python hw_pdf_to_new.py scans --out-dir out --debug debug
+```
+
+The script processes PDF files directly inside the specified directory (it does not recursively search subdirectories). Each PDF produces a corresponding `.txt` file.
+
+### 3. Produce plain text without the header and page separators
+
+```bash
+python hw_pdf_to_new.py scans --plain
+```
+
+The output contains the page text without the transcript header and page banners.
+
+### 4. Combine a batch into one additional file
+
+```bash
+python hw_pdf_to_new.py scans --combine
+```
+
+In addition to the individual transcript files, this creates:
 
 ```text
-handwritten_pdf_to_new.py
+out/ALL_TRANSCRIPTS.txt
 ```
 
-would be preferable.
+### 5. Run VLM-based structured Excel extraction
 
-## Basic usage
+Specify the desired column names:
 
-### 1. VLM transcription only
-
-Use this when the goal is simply to determine what text is present in the document.
-
-```powershell
-python hw_pdf_to_xlsx_backup.py scans\scan.pdf --engine vlm --mode text --out-dir out_text --debug dbg_text
+```bash
+python hw_pdf_to_new.py scans --mode lines --columns "Name,Address,Date" --out-dir out_excel --debug debug_excel
 ```
 
-Output:
+This workflow uses the VLM to transcribe and analyse each page, then uses the text model to extract values for the requested columns. It creates an `.xlsx` workbook for each PDF.
 
-```text
-out_text\scan.txt
+The column names above are examples only. Use the fields required by the actual document-processing task; do not assume that every document contains those fields.
+
+### 6. Run the optional TrOCR cells workflow
+
+Install the optional TrOCR dependencies first:
+
+```bash
+python hw_pdf_to_new.py scans --engine trocr --mode cells --out-dir out_cells --debug debug_cells
 ```
 
-Debug files include the processed page image and the VLM transcript for each page.
+This mode attempts to detect table-like cells and recognises each detected cell with TrOCR.
 
-### 2. Process multiple PDFs as text
+### 7. Run the optional TrOCR lines workflow
 
-```powershell
-python hw_pdf_to_new.py scans --engine vlm --columns "Field,Value" --out-dir out_fixed --debug dbg_fixed --vlm-model qwen2.5vl:7b
+```bash
+python hw_pdf_to_new.py scans --engine trocr --mode lines --columns "Name,Address,Date" --out-dir out_lines
 ```
 
-Every PDF in `scans` is processed.
+By default, the recognised lines are sent to the text model for structured extraction. To skip the LLM step and write the recognised lines directly into the workbook:
 
-### 3. Structured Excel extraction
-
-When the required fields are known:
-
-```powershell
-python hw_pdf_to_xlsx_backup.py scans --engine vlm --columns "Name,Address,Year" --out-dir out_excel --debug dbg_excel
+```bash
+python hw_pdf_to_new.py scans --engine trocr --mode lines --no-llm --out-dir out_lines
 ```
 
-The workbook contains:
+## Output and debugging
 
-- **Data** — requested fields.
-- **Evidence** — evidence associated with extracted values.
-- **Raw OCR** — the original VLM transcription/extraction information retained for inspection.
+### Text output
 
-If a requested value cannot be supported by the transcript, the validation layer removes the unsupported value instead of accepting an inferred value.
+The default workflow creates one `.txt` file per input PDF. Text files are written as UTF-8 with a byte-order mark (BOM) and Windows-style line endings to improve compatibility with Windows Notepad and non-English characters.
 
-### 4. Example with a single PDF
+By default, the transcript includes:
 
-```powershell
-python hw_pdf_to_xlsx_backup.py scans\scan5.pdf --engine vlm --columns "Name,Address,Year" --out-dir out_excel --debug dbg_excel
+- Source PDF name
+- Number of pages
+- Recognition engine and model
+- A page heading for each page
+- The recognised text
+- Any label/value pairs returned by Phase 2
+
+Use `--plain` to omit the header and page headings.
+
+### Debug output
+
+Pass `--debug` with a directory name:
+
+```bash
+python hw_pdf_to_new.py scans/scan.pdf --debug debug
 ```
 
-## Important: do not invent fields yet
+For the VLM workflow, the debug directory stores page images and the corresponding page transcripts. The TrOCR cells workflow can also save detected cell crops.
 
-The final document format has not been provided yet.
+Use these files to identify where a failure occurs:
 
-Do **not** hard-code fields such as:
+1. **Rendering/image issue:** the page image is missing, blank, or difficult to read.
+2. **Recognition issue:** the page image is readable, but the model transcribes the handwriting incorrectly or omits it.
+3. **Extraction issue:** the transcript contains the information, but the Excel extraction does not place it in the expected column.
 
-```text
-Name
-Address
-Country
-State
-ZIP
-Date
-```
-
-unless the actual internship documents require them.
-
-The correct workflow is:
-
-1. Receive representative PDFs.
-2. Inspect their layouts and handwriting.
-3. Identify the actual required fields.
-4. Test transcription quality.
-5. Define the Excel schema.
-6. Improve preprocessing/model choice where the real documents expose weaknesses.
-7. Measure accuracy against manually verified ground truth.
-
-## Anti-hallucination design
-
-The extraction prompt explicitly instructs the LLM to:
-
-- use only information present in the OCR transcript;
-- never guess missing information;
-- never infer a country/state/city/etc.;
-- preserve values as written;
-- provide evidence for extracted values.
-
-Example:
-
-```text
-OCR:
-Essex
-```
-
-The system should not turn that into:
-
-```text
-Country = USA
-```
-
-because `USA` was not present in the OCR text.
-
-If the OCR says:
-
-```text
-State: Essex
-```
-
-then:
-
-```text
-State = Essex
-Evidence = State: Essex
-```
-
-is supportable.
-
-This does not guarantee perfect OCR. The validation layer only checks whether an extracted value is supported by the transcript; it cannot determine whether the original handwriting was transcribed correctly.
-
-## Debugging
-
-For difficult documents, use the `--debug` option:
-
-```powershell
-python hw_pdf_to_xlsx_backup.py scans\scan.pdf --engine vlm --mode text --out-dir out --debug dbg
-```
-
-Inspect:
-
-```text
-dbg\
-  <document>_p1.png
-  <document>_p1.txt
-  <document>_p2.png
-  <document>_p2.txt
-  ...
-```
-
-This helps separate three different problems:
-
-1. **Image problem** — the page is poorly rendered or cleaned.
-2. **Transcription problem** — the VLM cannot read the handwriting.
-3. **Extraction problem** — the transcript is readable but structured extraction fails.
-
-Do not try to solve all three problems with one prompt.
+Debug images and transcripts may contain the same sensitive information as the source documents. Keep them private and out of version control.
 
 ## Command-line options
 
-The current script supports:
+The script accepts the following arguments:
 
-```text
---engine {trocr,vlm}
---mode {cells,lines,text}
---columns COLUMNS
---out-dir OUT_DIR
---debug DEBUG
---dpi DPI
---trocr-model TROCR_MODEL
---vlm-model VLM_MODEL
---vlm-max-side VLM_MAX_SIDE
---ollama-model OLLAMA_MODEL
---ollama-url OLLAMA_URL
---no-llm
---num-ctx NUM_CTX
+| Argument | Default | Description |
+|---|---|---|
+| `input` | Required | A PDF file or a directory containing PDF files |
+| `--engine` | `vlm` | Recognition engine: `vlm` or `trocr` |
+| `--mode` | `text` | `text` for text output; `cells` or `lines` for Excel workflows |
+| `--columns` | Empty | Comma-separated Excel column names |
+| `--out-dir` | `out` | Output directory |
+| `--debug` | Empty | Optional directory for debug artifacts |
+| `--dpi` | `300` | PDF rendering resolution |
+| `--trocr-model` | `microsoft/trocr-base-handwritten` | Hugging Face TrOCR model |
+| `--vlm-model` | `qwen2.5vl:7b` | Ollama VLM model |
+| `--vlm-max-side` | `2800` | Maximum page-image side length sent to the VLM |
+| `--ollama-model` | `qwen2.5:7b` | Ollama text model for extraction |
+| `--ollama-url` | `http://localhost:11434` | Ollama server URL |
+| `--no-llm` | Off | Skip the text-model extraction step in TrOCR lines mode |
+| `--num-ctx` | `8192` | Ollama context-window setting |
+| `--plain` | Off | Write text without the transcript header and page banners |
+| `--combine` | Off | Also create `ALL_TRANSCRIPTS.txt` for text-mode batches |
+
+To see the command-line help:
+
+```bash
+python hw_pdf_to_new.py --help
 ```
 
-Defaults currently include:
+## Accuracy and limitations
+
+This is a prototype, not a guaranteed or production-grade OCR system.
+
+- Handwriting recognition is model-dependent and can misread digits, dates, names, and other visually similar characters.
+- Tables, unusual layouts, low-resolution scans, faint writing, and multi-language documents may reduce accuracy.
+- Phase 2 is a separate VLM analysis pass. It may return incomplete or incorrect label/value relationships; treat its output as suggestions that require verification.
+- The Excel evidence/validation logic checks whether extracted values are supported by the OCR transcript. It cannot prove that the transcript itself matches the original handwriting.
+- A blank or incomplete transcript does not necessarily mean that the PDF is empty; inspect the rendered page image and debug output.
+
+Always compare important extracted values against the original document. Do not use the output as verified data without appropriate human review.
+
+## Development approach
+
+The final document formats, languages, fields, accuracy targets, and performance requirements should be established using representative documents.
+
+A sensible iteration cycle is:
 
 ```text
-engine       = trocr
-mode         = cells
-dpi          = 220
-vlm-model    = qwen3-vl:8b
-ollama-model = qwen2.5:7b
-vlm-max-side = 1800
-num-ctx      = 8192
-```
-
-For the internship's current VLM workflow, explicitly use:
-
-```text
---engine vlm
-```
-
-and choose either:
-
-```text
---mode text
-```
-
-for transcription-only testing, or:
-
-```text
---columns "..."
-```
-
-for structured extraction.
-
-## Optional TrOCR path
-
-The script also contains a TrOCR implementation using:
-
-```text
-microsoft/trocr-base-handwritten
-```
-
-This path requires additional packages such as `transformers` and `torch`.
-
-TrOCR is retained as an experimental/alternative engine. The VLM path is currently the main development path because the eventual document format and layout are not yet known.
-
-Do not reinstall PyTorch blindly on a CUDA-enabled machine. Use the appropriate PyTorch installation for the machine's CUDA environment.
-
-## Project structure
-
-A clean project should eventually look approximately like:
-
-```text
-ocr/
-├── handwritten_pdf_to_excel.py
-├── README.md
-├── requirements.txt
-├── requirements-trocr.txt
-├── .gitignore
-├── scans/
-│   └── # test PDFs only
-├── out/
-│   └── # generated files
-└── debug/
-    └── # generated debugging artifacts
-```
-
-Large model files should not be stored inside this repository. Ollama manages its own models separately.
-
-## What is currently known
-
-The prototype has been tested locally with handwritten/scanned test PDFs and the VLM workflow.
-
-Observed behavior varies substantially between documents. Some pages transcribe successfully while difficult pages may return incomplete or empty output. This is expected at the prototype stage because the real internship document set has not yet been provided.
-
-Therefore:
-
-> **Current status: working prototype, not yet validated against the real production documents.**
-
-## What remains intentionally undefined
-
-The following should be decided after representative internship PDFs are received:
-
-- required fields;
-- document languages;
-- handwriting styles;
-- expected OCR accuracy;
-- acceptable confidence/validation rules;
-- page/layout variations;
-- table handling;
-- handwritten vs printed text;
-- multi-document batch requirements;
-- final Excel schema;
-- whether human review is required for uncertain values;
-- performance requirements.
-
-## Development policy
-
-Until representative documents are available, avoid unnecessary optimization.
-
-The next development cycle should be driven by real documents:
-
-```text
-Real PDFs
-   ↓
-Failure cases
-   ↓
-Measure the failure
-   ↓
+Representative documents
+        |
+        v
+Record recognition/extraction errors
+        |
+        v
+Identify the source of each error
+        |
+        v
 Change one part of the pipeline
-   ↓
-Retest
-   ↓
-Keep/revert the change
+        |
+        v
+Retest against the same examples
+        |
+        v
+Keep or revert the change
 ```
 
-This prevents optimizing the system for artificial test scans that may not resemble the internship data.
+Avoid optimizing only for artificial test scans that may not resemble the documents the application will eventually process.
 
-## Privacy
+## Privacy and data handling
 
-Scanned forms may contain personal or confidential information.
+The default VLM workflow sends page images to the configured Ollama server. With the default URL, that server is running on the local machine. The script does not require a cloud OCR API.
 
-- Do not upload confidential documents to public repositories.
-- Do not commit real scans to Git.
-- Do not commit generated Excel files containing personal data.
-- Do not commit debug images containing personal data.
-- Keep local model/data directories outside version control.
-- Share documents only through the approved university/company channels.
+However, local processing does not automatically make every environment private. Check the configured Ollama URL and the machine's data-handling policies before processing confidential documents.
 
-## Current project status
+- Do not commit real or confidential PDFs to the repository.
+- Do not commit generated transcripts, spreadsheets, or debug images.
+- Keep sensitive test documents and generated output in local, ignored directories.
+- Do not upload confidential documents to public AI services.
+- Share documents only through approved university or company channels.
 
-**Prototype stage**
+## Project status
 
-Completed:
+**Current status: working prototype; real-document validation is still pending.**
 
-- PDF rendering
-- image preprocessing
-- local VLM transcription
-- text-only mode
-- optional structured extraction
-- evidence generation
-- evidence validation
-- Excel generation
-- debug output
-
-Waiting for:
-
-- representative internship PDFs
-- final field/schema requirements
-- accuracy expectations
-- next mentor-defined task
-
-The system should be improved further only after these requirements are known.
+The repository contains the main VLM-to-text workflow and optional Excel/TrOCR paths. The next improvements should be based on representative documents and clearly defined requirements, rather than assumptions about the final document format.
